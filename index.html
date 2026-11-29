@@ -1136,17 +1136,31 @@ function doPost(e) {
       return msg;
     }
 
-    // توليد رسالة الإجمالي فقط مع وقت النسخ
+    // توليد رسالة الإجمالي فقط: آخر عمليتين أولاً ثم الإجمالي مع التاريخ والوقت
     function generateSummaryText() {
       if (!activeCustomer || !ledger[activeCustomer]) return '';
       const c = ledger[activeCustomer];
       let d = 0, cr = 0;
-      c.transactions.forEach(t => t.type === 'debit' ? d += t.amount : cr += t.amount);
+      const txs = Array.isArray(c.transactions) ? [...c.transactions] : [];
+      txs.forEach(t => t.type === 'debit' ? d += t.amount : cr += t.amount);
       const now = new Date();
       let msg = `*ملخص حساب - شبكة نائف نت اللاسلكية*\n`;
       msg += `العميل: *${activeCustomer}*\n`;
       if (c.phone) msg += `الجوال: ${c.phone}\n`;
       msg += `وقت النسخ: ${now.toLocaleString('ar-YE')}\n-------------------------\n`;
+
+      if (txs.length > 0) {
+        const sortedTxs = txs.sort((a, b) => new Date(a.date) - new Date(b.date) || (a.id || 0) - (b.id || 0));
+        const lastTwo = sortedTxs.slice(-2);
+        msg += `*آخر ${lastTwo.length === 1 ? 'عملية' : 'عمليتين'}:*\n`;
+        lastTwo.forEach(t => {
+          const txTime = t.time || (t.id ? new Date(Number(t.id)).toLocaleTimeString('ar-YE', { hour: '2-digit', minute: '2-digit' }) : '');
+          const dateTimeLabel = txTime ? `${t.date} (${txTime})` : t.date;
+          msg += `• ${dateTimeLabel} | ${t.note}: ${Number(t.amount).toLocaleString()} ريال (${t.type === 'debit' ? 'عليه' : 'واصل'})\n`;
+        });
+        msg += `-------------------------\n`;
+      }
+
       msg += `إجمالي عليه (مدين): ${d.toLocaleString()} ريال\n`;
       msg += `إجمالي له (مسدد): ${cr.toLocaleString()} ريال\n`;
       msg += `*الرصيد المتبقي المطلوب: ${(d - cr).toLocaleString()} ريال*\n`;
@@ -1176,7 +1190,7 @@ function doPost(e) {
     function copySummaryText() {
       const msg = generateSummaryText();
       if (!msg) return;
-      copyPlainText(msg, '✅ تم نسخ الإجمالي المتبقي فقط مع الوقت!');
+      copyPlainText(msg, '✅ تم نسخ الإجمالي المتبقي مع آخر عمليتين والتاريخ والوقت!');
     }
 
     // دالة سؤال المستخدم عند الضغط على إرسال واتساب (مفصل أو إجمالي فقط)
@@ -1612,7 +1626,9 @@ function doPost(e) {
       const phone = (phoneIn.value || '').trim();
       const type = typeIn.value;
       const amount = parseFloat(amountIn.value);
-      const date = dateIn.value || new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const date = dateIn.value || now.toISOString().slice(0, 10);
+      const time = now.toLocaleTimeString('ar-YE', { hour: '2-digit', minute: '2-digit' });
       const chClean = buildFormattedChannelSuffix();
       const defaultNote = type === 'debit' ? `قيد كروت / باقات${chClean}` : `دفعة / تسديد${chClean}`;
       const note = (noteIn.value || '').trim() || defaultNote;
@@ -1631,6 +1647,7 @@ function doPost(e) {
       ledger[name].transactions.push({
         id: Date.now(),
         date,
+        time,
         type,
         amount,
         note
