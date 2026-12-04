@@ -204,6 +204,10 @@
           <label>رابط السحابة (Google Apps Script Web App URL):</label>
           <input type="text" id="modal-cloud-url" placeholder="https://script.google.com/macros/s/..../exec">
         </div>
+        <div class="form-group" style="margin-bottom: 0;">
+          <label>🔑 مفتاح السحابة (نفس قيمة API_KEY في Google Apps Script):</label>
+          <input type="password" id="modal-cloud-key" autocomplete="off" placeholder="المفتاح السري">
+        </div>
         <div class="settings-grid">
           <div class="form-group" style="margin-bottom: 0;">
             <label>توكن بوت تيليجرام (Telegram Bot Token):</label>
@@ -228,55 +232,356 @@
             <span style="font-size: 11px; font-weight: 700; color: #38bdf8;">كود Google Apps Script الجاهز (انسخه والصقه في Extensions &gt; Apps Script):</span>
             <button onclick="copyGasCode()" class="btn btn-blue" style="padding: 5px 12px; font-size: 11px;">📋 نسخ الكود كامل</button>
           </div>
-          <pre id="gas-source-code">function getOrCreateSheet() {
+          <pre id="gas-source-code">// =====================================================================
+// نظام نائف نت - Google Apps Script (نسخة محصّنة)
+// قبل النشر: Project Settings ← Script properties ← أضف API_KEY بقيمة سرية طويلة
+// وضع نفس القيمة في التطبيقين (إعدادات السحابة ← مفتاح السحابة)
+// =====================================================================
+
+var SECRET_SETTING_KEYS = ["tgToken", "tgChatId", "appPin", "cloudPin", "webhookUrl"];
+
+var SCRIPT_VERSION = 2; // يظهر في الردود ليعرف التطبيق أن هذا السكربت محدّث
+
+function json_(obj) {
+  obj.ver = SCRIPT_VERSION;
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function deny_() {
+  return json_({ status: "error", message: "unauthorized" });
+}
+
+// يرفض كل شيء إذا لم يُضبط API_KEY (فشل آمن)
+function isAuthorized_(key) {
+  var secret = PropertiesService.getScriptProperties().getProperty("API_KEY");
+  return !!secret &amp;&amp; typeof key === "string" &amp;&amp; key === secret;
+}
+
+// حذف الأسرار من النسخة المخزنة في السحابة
+function stripSecrets_(db) {
+  if (db &amp;&amp; db.settings &amp;&amp; typeof db.settings === "object") {
+    SECRET_SETTING_KEYS.forEach(function(k) { delete db.settings[k]; });
+  }
+  return db;
+}
+
+// منع تفسير القيم كصيغ داخل الشيت (=  +  -  @)
+function safeCell_(v) {
+  var s = String(v == null ? "" : v);
+  return /^[=+\-@\t\r]/.test(s) ? "'" + s : s;
+}
+
+// فحص دفتر الحسابات القادم من تطبيق الحسابات البسيط: يرجع نص المشكلة أو "" إن كان سليماً
+function legacyProblem_(l) {
+  if (!l || typeof l !== "object" || Array.isArray(l)) return "الدفتر ليس بالصيغة المتوقعة";
+  var names = Object.keys(l);
+  if (names.length === 0) return "الدفتر فارغ (يُرفض لمنع مسح الحسابات بالخطأ)";
+  for (var i = 0; i &lt; names.length; i++) {
+    if (!l[names[i]] || !Array.isArray(l[names[i]].transactions)) {
+      return "الحساب «" + names[i] + "» بصيغة غير صالحة";
+    }
+  }
+  return "";
+}
+
+function getMainSpreadsheet() {
   var fileName = "حسابات شبكة نائف نت";
   var files = DriveApp.getFilesByName(fileName);
-  var ss;
   if (files.hasNext()) {
-    ss = SpreadsheetApp.open(files.next());
-  } else {
-    ss = SpreadsheetApp.create(fileName);
+    return SpreadsheetApp.open(files.next());
   }
-  var sheet = ss.getSheetByName("بيانات_الحسابات");
+  return SpreadsheetApp.create(fileName);
+}
+
+function getOrCreateTab(ss, tabName) {
+  var sheet = ss.getSheetByName(tabName);
   if (!sheet) {
-    sheet = ss.insertSheet("بيانات_الحسابات");
+    sheet = ss.insertSheet(tabName);
   }
   return sheet;
 }
 
-function doGet(e) {
-  var sheet = getOrCreateSheet();
+function getBackupFolder() {
+  var folders = DriveApp.getFoldersByName("نسخ_شبكة_نائف_نت");
+  return folders.hasNext() ? folders.next() : DriveApp.createFolder("نسخ_شبكة_نائف_نت");
+}
 
-  // حفظ عبر GET
-  if (e && e.parameter && e.parameter.save_data) {
-    sheet.getRange(1, 1).setValue(e.parameter.save_data);
-    return ContentService.createTextOutput(JSON.stringify({status: "ok"}))
-      .setMimeType(ContentService.MimeType.JSON);
+// تحويل صيغة التطبيق الجديد (db) إلى صيغة التطبيق القديم (ledger) مع دمج تفاصيل الأصناف تلقائياً
+function convertDbToLegacy(db) {
+  var legacy = {};
+  var clients = db.clients || [];
+  var transactions = db.transactions || [];
+  clients.forEach(function(c) {
+    var cTxs = transactions.filter(function(t) { return t.clientId === c.id; });
+    legacy[c.name] = {
+      phone: c.phone || "",
+      transactions: cTxs.map(function(t) {
+        var isCredit = (Number(t.paid) || 0) &gt; 0 &amp;&amp; (Number(t.billTotal) || 0) === 0;
+        var itemsText = (t.items &amp;&amp; t.items.length &gt; 0)
+          ? t.items.map(function(i) { return i.name + " (" + i.qty + "×" + i.price + ")"; }).join("، ")
+          : "";
+        var finalNote = itemsText
+          ? (t.note ? itemsText + " - " + t.note : itemsText)
+          : (t.note || "");
+
+        return {
+          id: Number(String(t.id || "").replace(/\D/g, "")) || Date.now(),
+          date: t.isoDate || (String(t.date || "").match(/\d{4}-\d{2}-\d{2}/) || [""])[0],
+          time: "",
+          type: isCredit ? "credit" : "debit",
+          amount: isCredit ? (Number(t.paid) || 0) : Math.abs(Number(t.billTotal) || 0),
+          note: finalNote
+        };
+      })
+    };
+  });
+  return legacy;
+}
+
+// تحويل صيغة التطبيق القديم (ledger) إلى صيغة التطبيق الجديد (db)
+function convertLegacyToDb(legacy) {
+  var db = {
+    cards: [
+      { id: "c1", name: "100", price: 80, retailPrice: 100 },
+      { id: "c2", name: "200", price: 180, retailPrice: 200 },
+      { id: "c3", name: "250", price: 225, retailPrice: 250 },
+      { id: "c4", name: "300", price: 270, retailPrice: 300 },
+      { id: "c5", name: "500", price: 450, retailPrice: 500 }
+    ],
+    clients: [],
+    transactions: [],
+    stockLogs: [],
+    expenses: [],
+    actualStockCounts: {}
+  };
+  var idx = 1;
+  var vNo = 1001;
+  Object.keys(legacy).forEach(function(custName) {
+    var entry = legacy[custName];
+    if (!entry || !Array.isArray(entry.transactions)) return;
+    var cid = "cl_sync_" + idx++;
+    var bal = 0;
+    var sortedTxs = entry.transactions.slice().sort(function(a, b) {
+      return String(a.date || "").localeCompare(String(b.date || "")) || (Number(a.id) || 0) - (Number(b.id) || 0);
+    });
+    sortedTxs.forEach(function(lt) {
+      var isDebit = lt.type === "debit";
+      var amt = Number(lt.amount) || 0;
+      var oldBal = bal;
+      var bill = isDebit ? amt : 0;
+      var paid = isDebit ? 0 : amt;
+      bal = oldBal + bill - paid;
+      db.transactions.unshift({
+        id: "tx_sync_" + (lt.id || (vNo + "_" + Math.floor(Math.random() * 9999))),
+        voucherNo: vNo++,
+        clientId: cid,
+        type: isDebit ? "details" : "payment",
+        isoDate: lt.date || "",
+        date: lt.date || "",
+        day: "",
+        items: [],
+        billTotal: bill,
+        oldBalance: oldBal,
+        grandTotal: oldBal + bill,
+        paid: paid,
+        payMethod: isDebit ? "" : "نقداً",
+        remaining: bal,
+        serialRange: "",
+        note: lt.note || ""
+      });
+    });
+    db.clients.push({
+      id: cid,
+      name: custName,
+      phone: entry.phone || "",
+      balance: bal
+    });
+  });
+  return db;
+}
+
+function readLatestFile(folder, fileName) {
+  var files = folder.getFilesByName(fileName);
+  if (files.hasNext()) {
+    return files.next().getBlob().getDataAsString();
   }
+  return "";
+}
 
-  // قراءة الحسابات للمزامنة
-  var data = sheet.getRange(1, 1).getValue();
-  return ContentService.createTextOutput(data || "{}")
-    .setMimeType(ContentService.MimeType.JSON);
+// لقطة يومية: تحفظ الحالة السابقة قبل أول كتابة في اليوم، وتبقى 14 يوماً
+function dailySnapshot_(folder, latestName, prefix) {
+  var prev = readLatestFile(folder, latestName);
+  if (!prev) return;
+  var tz = Session.getScriptTimeZone();
+  var name = prefix + Utilities.formatDate(new Date(), tz, "yyyy-MM-dd") + ".json";
+  if (!folder.getFilesByName(name).hasNext()) {
+    folder.createFile(name, prev, MimeType.PLAIN_TEXT);
+  }
+  var cutoff = Date.now() - 14 * 24 * 3600 * 1000;
+  var it = folder.getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    if (f.getName().indexOf("BACKUP_") === 0 &amp;&amp; f.getDateCreated().getTime() &lt; cutoff) {
+      f.setTrashed(true);
+    }
+  }
+}
+
+// ينشئ الملفات الجديدة أولاً ثم يحذف القديمة (لا نافذة يضيع فيها كل شيء)
+function saveLatestStateFiles(folder, dbObj, legacyObj) {
+  var old = [];
+  var it = folder.getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    var n = f.getName();
+    if (n === "LATEST_UNIFIED_DB.json" || n === "LATEST_LEGACY_LEDGER.json") old.push(f);
+  }
+  folder.createFile("LATEST_UNIFIED_DB.json", JSON.stringify(dbObj), MimeType.PLAIN_TEXT);
+  folder.createFile("LATEST_LEGACY_LEDGER.json", JSON.stringify(legacyObj), MimeType.PLAIN_TEXT);
+  old.forEach(function(f) { f.setTrashed(true); });
+}
+
+// حفظ دفتر الحسابات فقط (من التطبيق البسيط) دون المساس بقاعدة التطبيق الموحد
+function saveLegacyOnly_(folder, legacyObj) {
+  var old = [];
+  var it = folder.getFilesByName("LATEST_LEGACY_LEDGER.json");
+  while (it.hasNext()) old.push(it.next());
+  folder.createFile("LATEST_LEGACY_LEDGER.json", JSON.stringify(legacyObj), MimeType.PLAIN_TEXT);
+  old.forEach(function(f) { f.setTrashed(true); });
+}
+
+function doGet(e) {
+  try {
+    if (!e || !e.parameter || !isAuthorized_(e.parameter.key)) return deny_();
+
+    var folder = getBackupFolder();
+    var ss = getMainSpreadsheet();
+    var legacySheet = getOrCreateTab(ss, "بيانات_الحسابات");
+
+    if (e.parameter.action === "ping") {
+      return json_({ status: "success", result: "pong" });
+    }
+
+    if (e.parameter.action === "restore") {
+      var unifiedStr = readLatestFile(folder, "LATEST_UNIFIED_DB.json");
+      if (unifiedStr) {
+        return json_({ status: "success", data: stripSecrets_(JSON.parse(unifiedStr)) });
+      }
+      var legacyStr = readLatestFile(folder, "LATEST_LEGACY_LEDGER.json") || legacySheet.getRange(1, 1).getValue();
+      if (legacyStr) {
+        return json_({ status: "success", data: convertLegacyToDb(JSON.parse(legacyStr)) });
+      }
+      return json_({ status: "error", message: "لا توجد بيانات محفوظة في السحابة بعد" });
+    }
+
+    var latestLegacyStr = readLatestFile(folder, "LATEST_LEGACY_LEDGER.json") || legacySheet.getRange(1, 1).getValue();
+    return ContentService.createTextOutput(latestLegacyStr || "{}")
+      .setMimeType(ContentService.MimeType.JSON);
+
+  } catch (err) {
+    Logger.log("doGet error: " + err);
+    return json_({ status: "error", message: "خطأ في الخادم" });
+  }
 }
 
 function doPost(e) {
-  var sheet = getOrCreateSheet();
-  var rawData = "";
-
-  if (e && e.postData && e.postData.contents) {
-    rawData = e.postData.contents;
-  } else if (e && e.parameter && e.parameter.data) {
-    rawData = e.parameter.data;
+  var lock = LockService.getScriptLock();
+  try {
+    lock.waitLock(20000);
+  } catch (lockErr) {
+    return json_({ status: "error", message: "الخادم مشغول، أعد المحاولة" });
   }
 
-  if (rawData) {
-    sheet.getRange(1, 1).setValue(rawData);
-  }
+  try {
+    var rawData = "";
+    if (e &amp;&amp; e.postData &amp;&amp; e.postData.contents) {
+      rawData = e.postData.contents;
+    } else if (e &amp;&amp; e.parameter &amp;&amp; e.parameter.data) {
+      rawData = e.parameter.data;
+    }
 
-  return ContentService.createTextOutput(JSON.stringify({status: "ok"}))
-    .setMimeType(ContentService.MimeType.JSON);
-}</pre>
+    if (!rawData) {
+      return json_({ status: "error", message: "لا توجد بيانات" });
+    }
+
+    var parsed = JSON.parse(rawData);
+    if (!parsed || !isAuthorized_(parsed.key)) return deny_();
+
+    var folder = getBackupFolder();
+    var ss = getMainSpreadsheet();
+    var legacySheet = getOrCreateTab(ss, "بيانات_الحسابات");
+
+    // (أ) من التطبيق الموحد: { key, timestamp, data: db }
+    if (parsed.data &amp;&amp; Array.isArray(parsed.data.clients) &amp;&amp; Array.isArray(parsed.data.transactions)) {
+      var dbObj = stripSecrets_(parsed.data);
+      var legacyObj = convertDbToLegacy(dbObj);
+
+      dailySnapshot_(folder, "LATEST_UNIFIED_DB.json", "BACKUP_");
+      dailySnapshot_(folder, "LATEST_LEGACY_LEDGER.json", "BACKUP_LEGACY_");
+      saveLatestStateFiles(folder, dbObj, legacyObj);
+
+      var legacyJsonStr = JSON.stringify(legacyObj);
+      if (legacyJsonStr.length &lt; 49000) {
+        legacySheet.getRange(1, 1).setValue(legacyJsonStr);
+      }
+
+      updateReadableSheets(ss, dbObj, parsed.timestamp || new Date().toLocaleString());
+      return json_({ status: "success", result: "ok" });
+    }
+
+    // (ب) من تطبيق الحسابات البسيط: { key, timestamp, legacy: ledger }
+    if (parsed.legacy !== undefined) {
+      var problem = legacyProblem_(parsed.legacy);
+      if (problem) return json_({ status: "error", message: "دفتر الحسابات مرفوض: " + problem });
+      dailySnapshot_(folder, "LATEST_LEGACY_LEDGER.json", "BACKUP_LEGACY_");
+      saveLegacyOnly_(folder, parsed.legacy);
+
+      var legacyStr2 = JSON.stringify(parsed.legacy);
+      if (legacyStr2.length &lt; 49000) {
+        legacySheet.getRange(1, 1).setValue(legacyStr2);
+      }
+      return json_({ status: "success", result: "ok" });
+    }
+
+    return json_({ status: "error", message: "صيغة غير صالحة" });
+
+  } catch (err) {
+    Logger.log("doPost error: " + err);
+    return json_({ status: "error", message: "خطأ في الخادم" });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function updateReadableSheets(ss, db, timestamp) {
+  var clientsSheet = getOrCreateTab(ss, "حسابات_البقالات");
+  clientsSheet.clear();
+  clientsSheet.setRightToLeft(true);
+  clientsSheet.appendRow(["م", "اسم العميل", "رقم الهاتف", "عدد العمليات", "إجمالي عليه", "إجمالي له", "المتبقي (ريال)"]);
+  clientsSheet.getRange(1, 1, 1, 7).setBackground("#1e3a8a").setFontColor("#ffffff").setFontWeight("bold");
+
+  var clients = db.clients || [];
+  var transactions = db.transactions || [];
+  clients.forEach(function(c, idx) {
+    var cTxs = transactions.filter(function(t) { return t.clientId === c.id; });
+    var cSales = 0, cPaid = 0;
+    cTxs.forEach(function(t) {
+      cSales += (Number(t.billTotal) || 0);
+      cPaid += (Number(t.paid) || 0);
+    });
+    clientsSheet.appendRow([idx + 1, safeCell_(c.name), safeCell_(c.phone || "-"), cTxs.length, cSales, cPaid, Number(c.balance) || 0]);
+  });
+  clientsSheet.appendRow(["آخر تحديث:", safeCell_(timestamp)]);
+}
+
+function grantPermissions() {
+  var ss = getMainSpreadsheet();
+  var folder = getBackupFolder();
+  var hasKey = !!PropertiesService.getScriptProperties().getProperty("API_KEY");
+  Logger.log("تم منح الأذونات بنجاح: " + ss.getName() + " | " + folder.getName() + " | API_KEY مضبوط: " + hasKey);
+}
+</pre>
         </div>
 
         <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px;">
@@ -285,6 +590,7 @@ function doPost(e) {
             <li><strong>نسخ الكود:</strong> اضغط على زر <strong>📋 نسخ الكود كامل</strong> بالأعلى لنسخ كود Google Apps Script.</li>
             <li><strong>فتح محرر السكربت:</strong> افتح حسابك في <strong>Google Drive</strong> أو أنشئ جدول بيانات جديد في <strong>Google Sheets</strong>، ثم من القائمة العلوية اختر <strong>Extensions</strong> ثم <strong>Apps Script</strong>.</li>
             <li><strong>لصق وحفظ الكود:</strong> احذف أي كود افتراضي موجود داخل المحرر، والصق الكود الذي نسخته، ثم اضغط أيقونة الحفظ (Save).</li>
+            <li><strong>إضافة المفتاح السري:</strong> من <strong>Project Settings ⬅️ Script properties</strong> أضف خاصية باسم <strong>API_KEY</strong> وقيمتها نص سري طويل، ثم ضع نفس النص في خانة <strong>🔑 مفتاح السحابة</strong> هنا.</li>
             <li><strong>نشر السكربت كـ Web App:</strong> اضغط على زر <strong>Deploy</strong> في الأعلى ثم اختر <strong>New deployment</strong>، ومن أيقونة الترس بجانب Select type اختر <strong>Web app</strong>.</li>
             <li><strong>ضبط الصلاحيات:</strong> في خانة <strong>Execute as</strong> اتركها <strong>Me</strong>، وفي خانة <strong>Who has access</strong> اختر <strong>Anyone</strong>، ثم اضغط <strong>Deploy</strong> ووافق على الأذونات.</li>
             <li><strong>ربط الرابط بالنظام:</strong> انسخ رابط <strong>Web app URL</strong> الناتج، ثم اضغط في شريط النظام على زر <strong>⚙️ إعدادات السحابة وتيليجرام والتعليمات</strong> والصق الرابط ليتم الربط والمزامنة تلقائياً (وسيُنشئ السكربت تلقائياً ملفاً باسم <strong>حسابات شبكة نائف نت</strong> وبداخله ورقة <strong>بيانات_الحسابات</strong>).</li>
@@ -338,6 +644,19 @@ function doPost(e) {
     </header>
 
     <div id="status-bar" class="status-bar no-print"></div>
+
+    <div id="conn-panel" class="no-print" style="background:#fff; border:1px solid #cbd5e1; border-radius:12px; padding:10px 12px; margin:8px 0; font-size:12px; line-height:1.9;">
+      <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+        <strong style="font-size:13px;">📡 حالة الاتصال</strong>
+        <button onclick="checkConnections()" class="btn btn-cyan" style="font-size:11px; padding:5px 10px;">🔍 فحص الاتصال الآن</button>
+      </div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+        <button onclick="pullFromGoogle()" class="btn btn-green" style="font-size:12px; padding:7px 12px; flex:1;">⬇️ جلب من جوجل</button>
+        <button onclick="pushToGoogle()" class="btn btn-blue" style="font-size:12px; padding:7px 12px; flex:1;">⬆️ رفع إلى جوجل</button>
+      </div>
+      <div id="conn-google"></div>
+      <div id="conn-telegram"></div>
+    </div>
 
     <div class="nav-tabs no-print">
       <button id="tab-btn-entry" class="nav-tab active" onclick="showView('entry')">➕ تسجيل حركة جديدة</button>
@@ -701,11 +1020,12 @@ function doPost(e) {
     }
 
     setInterval(updateLiveClock, 1000);
-    window.addEventListener('online', updateAppStatusBadge);
-    window.addEventListener('offline', updateAppStatusBadge);
+    window.addEventListener('online', () => { updateAppStatusBadge(); renderConnPanel(); });
+    window.addEventListener('offline', () => { updateAppStatusBadge(); renderConnPanel(); });
 
     function openUnifiedPanel(initialTab = 'settings') {
       document.getElementById('modal-cloud-url').value = cloudURL;
+      document.getElementById('modal-cloud-key').value = localStorage.getItem('naif_net_cloud_key') || '';
       document.getElementById('modal-tg-token').value = telegramToken;
       document.getElementById('modal-tg-chatid').value = telegramChatId;
       switchModalTab(initialTab);
@@ -735,9 +1055,12 @@ function doPost(e) {
       telegramToken = document.getElementById('modal-tg-token').value.trim();
       telegramChatId = document.getElementById('modal-tg-chatid').value.trim();
       localStorage.setItem('naif_net_cloud_url', cloudURL);
+      localStorage.setItem('naif_net_cloud_key', document.getElementById('modal-cloud-key').value.trim());
       localStorage.setItem('naif_net_tg_token', telegramToken);
       localStorage.setItem('naif_net_tg_chatid', telegramChatId);
       notify('✅ تم حفظ إعدادات السحابة وتيليجرام بنجاح!', '#059669');
+      conn.gState = 'unknown'; conn.tgState = 'unknown';
+      renderConnPanel();
     }
 
     function copyGasCode() {
@@ -777,6 +1100,111 @@ function doPost(e) {
       document.body.removeChild(ta);
     }
 
+    // ===== حالة الاتصال (جوجل / تيليجرام) =====
+    let conn = (() => { try { return JSON.parse(localStorage.getItem('naif_net_conn') || '{}'); } catch (_) { return {}; } })();
+    conn.gState = 'unknown'; conn.gMsg = '';
+    conn.tgState = 'unknown'; conn.tgMsg = '';
+
+    function connEsc(v) {
+      return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function connFmt(t) {
+      try { return new Date(t).toLocaleString('en-GB', { hour12: false }).replace(',', ''); } catch (_) { return ''; }
+    }
+    function connSave() {
+      try { localStorage.setItem('naif_net_conn', JSON.stringify({ lastPull: conn.lastPull, lastPush: conn.lastPush, lastTg: conn.lastTg })); } catch (_) {}
+    }
+    function connSet(part, state, msg) {
+      conn[part + 'State'] = state;
+      conn[part + 'Msg'] = msg || '';
+      renderConnPanel();
+    }
+    function connMark(kind, ok, text) {
+      conn[kind] = { t: Date.now(), ok: !!ok, text: text || '' };
+      connSave();
+      renderConnPanel();
+    }
+    function connLast(rec, okLabel) {
+      if (!rec) return 'لم يتم بعد';
+      return rec.ok
+        ? `✅ ${connFmt(rec.t)}${rec.text ? ' (' + connEsc(rec.text) + ')' : ''}`
+        : `❌ فشل ${connFmt(rec.t)}${rec.text ? ': ' + connEsc(rec.text) : ''}`;
+    }
+    function tgReason(desc) {
+      const d = String(desc || '');
+      if (/chat not found/i.test(d)) return 'معرّف المحادثة غير صحيح أو لم تبدأ محادثة مع البوت';
+      if (/forbidden/i.test(d)) return 'البوت محظور أو غير مضاف للمحادثة';
+      if (/unauthorized|^not found$/i.test(d)) return 'التوكن غير صحيح';
+      return d || 'خطأ غير معروف';
+    }
+
+    function renderConnPanel() {
+      const g = document.getElementById('conn-google');
+      const t = document.getElementById('conn-telegram');
+      if (!g || !t) return;
+      const online = navigator.onLine;
+      const key = (localStorage.getItem('naif_net_cloud_key') || '').trim();
+
+      let gs;
+      if (!cloudURL) gs = ['⚪', 'جوجل غير مضبوط', 'أدخل رابط السحابة والمفتاح من الإعدادات', '#64748b'];
+      else if (!key) gs = ['🟠', 'جوجل: ينقصه المفتاح', 'أدخل مفتاح السحابة من الإعدادات', '#b45309'];
+      else if (!online) gs = ['🔴', 'غير متصل بجوجل', 'لا يوجد اتصال بالإنترنت', '#b91c1c'];
+      else if (conn.gState === 'busy') gs = ['⏳', 'جاري الاتصال بجوجل...', '', '#1d4ed8'];
+      else if (conn.gState === 'ok') gs = ['🟢', 'متصل بجوجل', conn.gMsg, '#047857'];
+      else if (conn.gState === 'bad') gs = ['🔴', 'غير متصل بجوجل', conn.gMsg, '#b91c1c'];
+      else gs = ['⚪', 'جوجل: لم يُفحص بعد', 'اضغط «فحص الاتصال الآن»', '#64748b'];
+
+      g.innerHTML = `<div style="color:${gs[3]}; font-weight:700;">☁️ ${gs[0]} ${connEsc(gs[1])}${gs[2] ? ' <span style="font-weight:400;">— ' + connEsc(gs[2]) + '</span>' : ''}</div>
+        <div style="color:#475569;">⬇️ آخر جلب من جوجل: ${connLast(conn.lastPull)}<br>⬆️ آخر رفع إلى جوجل: ${connLast(conn.lastPush)}</div>`;
+
+      let ts;
+      if (!telegramToken || !telegramChatId) ts = ['⚪', 'تيليجرام غير مضبوط', 'أدخل التوكن ومعرّف المحادثة من الإعدادات', '#64748b'];
+      else if (!online) ts = ['🔴', 'غير متصل بتيليجرام', 'لا يوجد اتصال بالإنترنت', '#b91c1c'];
+      else if (conn.tgState === 'busy') ts = ['⏳', 'جاري الاتصال بتيليجرام...', '', '#1d4ed8'];
+      else if (conn.tgState === 'ok') ts = ['🟢', 'متصل بتيليجرام', conn.tgMsg, '#047857'];
+      else if (conn.tgState === 'bad') ts = ['🔴', 'غير متصل بتيليجرام', conn.tgMsg, '#b91c1c'];
+      else ts = ['⚪', 'تيليجرام: لم يُفحص بعد', 'اضغط «فحص الاتصال الآن»', '#64748b'];
+
+      t.innerHTML = `<div style="color:${ts[3]}; font-weight:700; margin-top:4px;">✈️ ${ts[0]} ${connEsc(ts[1])}${ts[2] ? ' <span style="font-weight:400;">— ' + connEsc(ts[2]) + '</span>' : ''}</div>
+        <div style="color:#475569;">📤 آخر نسخة أُرسلت إلى تيليجرام: ${connLast(conn.lastTg)}</div>`;
+    }
+
+    async function checkTelegram() {
+      if (!telegramToken || !telegramChatId) { connSet('tg', 'unknown'); return; }
+      connSet('tg', 'busy');
+      try {
+        const me = await (await fetch(`https://api.telegram.org/bot${telegramToken}/getMe`)).json();
+        if (!me.ok) { connSet('tg', 'bad', tgReason(me.description)); return; }
+        const ch = await (await fetch(`https://api.telegram.org/bot${telegramToken}/getChat?chat_id=${encodeURIComponent(telegramChatId)}`)).json();
+        if (!ch.ok) { connSet('tg', 'bad', tgReason(ch.description)); return; }
+        connSet('tg', 'ok', 'البوت @' + (me.result && me.result.username ? me.result.username : '') + ' يصل إلى المحادثة');
+      } catch (e) {
+        connSet('tg', 'bad', navigator.onLine ? 'تعذر الوصول إلى تيليجرام (قد يكون محجوباً على شبكتك)' : 'لا يوجد اتصال بالإنترنت');
+      }
+    }
+
+    // فحص حقيقي بلا تعديل على بياناتك: جوجل (الرابط + المفتاح) وتيليجرام (التوكن + المحادثة)
+    async function checkConnections() {
+      renderConnPanel();
+      if (cloudURL && cloudKeyNow()) {
+        connSet('g', 'busy');
+        try {
+          const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'action=ping&nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()));
+          const data = await res.json();
+          if (data && data.status === 'error') {
+            connSet('g', 'bad', data.message === 'unauthorized' ? 'المفتاح غير صحيح' : (data.message || 'خطأ من الخادم'));
+          } else if (data && data.status === 'success' && data.ver >= 2) {
+            connSet('g', 'ok', 'السكربت محدّث والمفتاح صحيح');
+          } else {
+            connSet('g', 'bad', 'سكربت جوجل قديم لا يقبل هذا التطبيق: انشر نسخة جديدة (Deploy ← Manage deployments ← Edit ← New version)');
+          }
+        } catch (e) {
+          connSet('g', 'bad', navigator.onLine ? 'تعذر الوصول إلى رابط السحابة (تأكد من الرابط وأن النشر Anyone)' : 'لا يوجد اتصال بالإنترنت');
+        }
+      }
+      await checkTelegram();
+    }
+
     function notify(text, color = '#2563eb') {
       const el = document.getElementById('status-bar');
       el.style.display = 'block';
@@ -804,6 +1232,7 @@ function doPost(e) {
       formData.append('document', blob, `naif-net-backup-${dateTimeString}.json`);
       formData.append('caption', `📦 نسخة احتياطية لنظام نائف نت\n📅 التاريخ والوقت: ${now.toLocaleString('ar-YE')}`);
 
+      connSet('tg', 'busy');
       notify('⏳ جاري إرسال النسخة الاحتياطية إلى تيليجرام...');
 
       try {
@@ -814,13 +1243,18 @@ function doPost(e) {
 
         let result = await response.json();
         if (result.ok) {
+          connSet('tg', 'ok', 'تم الإرسال بنجاح'); connMark('lastTg', true, '');
           notify('✅ تم إرسال النسخة الاحتياطية إلى تيليجرام بنجاح!', '#059669');
         } else {
-          notify('❌ فشل الإرسال، تأكد من صحة التوكن والـ ID.');
+          const why = tgReason(result.description);
+          connSet('tg', 'bad', why); connMark('lastTg', false, why);
+          notify('❌ فشل الإرسال: ' + why);
         }
       } catch (error) {
         console.error(error);
-        notify('⚠️ حدث خطأ في الاتصال بشبكة تيليجرام.');
+        const why = navigator.onLine ? 'تعذر الوصول إلى تيليجرام (قد يكون محجوباً على شبكتك)' : 'لا يوجد اتصال بالإنترنت';
+        connSet('tg', 'bad', why); connMark('lastTg', false, why);
+        notify('⚠️ ' + why);
       }
     }
 
@@ -853,34 +1287,189 @@ function doPost(e) {
       event.target.value = '';
     }
 
+    function cloudKeyNow() {
+      return (localStorage.getItem('naif_net_cloud_key') || '').trim();
+    }
+
+    function isValidLedger(d) {
+      if (!d || typeof d !== 'object' || Array.isArray(d)) return false;
+      return Object.keys(d).every(n => d[n] && Array.isArray(d[n].transactions));
+    }
+
+    let cloudPushing = false;
+    let cloudPushAgain = false;
+
+    // رفع الدفتر إلى السحابة مع التحقق من رد الخادم (لا نجاح كاذب)
+    function cloudFailReason(out) {
+      if (!out) return 'ردّ غير مفهوم من الخادم (تأكد من رابط السكربت وأن النشر Anyone)';
+      if (out.message === 'unauthorized') return 'المفتاح غير صحيح';
+      if (out.status === 'error' && !(out.ver >= 2) && /صيغة غير صالحة/.test(out.message || '')) {
+        return 'سكربت جوجل قديم لا يقبل هذا التطبيق: انشر نسخة جديدة (Deploy ← Manage deployments ← Edit ← New version)';
+      }
+      return out.message || 'خطأ من الخادم';
+    }
+
+    // رفع الدفتر إلى السحابة مع التحقق من رد الخادم، ويرجع {ok, msg}
+    async function pushLedgerToCloud() {
+      if (cloudPushing) { cloudPushAgain = true; return { ok: null, msg: 'busy' }; }
+      cloudPushing = true;
+      connSet('g', 'busy');
+      let result = { ok: false, msg: 'خطأ' };
+      try {
+        const payload = JSON.stringify({
+          timestamp: new Date().toLocaleString('en-GB'),
+          key: cloudKeyNow(),
+          legacy: ledger
+        });
+        const res = await fetch(cloudURL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: payload
+        });
+        let out = null;
+        try { out = JSON.parse(await res.text()); } catch (_) {}
+        if (out && (out.status === 'success' || out.status === 'ok' || out.result === 'ok')) {
+          if (!cloudPushAgain) localStorage.removeItem('naif_net_dirty');
+          connSet('g', 'ok', 'تم الرفع بنجاح'); connMark('lastPush', true, '');
+          notify('تم حفظ وتحديث الحسابات في السحابة بنجاح! ✅', '#059669');
+          result = { ok: true, msg: '' };
+        } else {
+          const why = cloudFailReason(out);
+          connSet('g', 'bad', why); connMark('lastPush', false, why);
+          notify(out && out.message === 'unauthorized'
+            ? '🔑 مفتاح السحابة غير صحيح، لم تُرفع الحسابات (محفوظة في جهازك)'
+            : 'تعذر رفع الحسابات: ' + why + ' (محفوظة في جهازك)');
+          result = { ok: false, msg: why };
+        }
+      } catch (err) {
+        const why = navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت';
+        connSet('g', 'bad', why); connMark('lastPush', false, 'لا يوجد اتصال');
+        notify('لا يوجد اتصال بالسحابة، الحسابات محفوظة في جهازك وستُرفع لاحقاً');
+        result = { ok: false, msg: why };
+      } finally {
+        cloudPushing = false;
+        if (cloudPushAgain) { cloudPushAgain = false; pushLedgerToCloud(); }
+      }
+      return result;
+    }
+
     async function syncWithCloud() {
       if (!cloudURL) {
         openUnifiedPanel('settings');
         return;
       }
+      if (!cloudKeyNow()) {
+        notify('🔑 أدخل مفتاح السحابة في الإعدادات أولاً');
+        openUnifiedPanel('settings');
+        return;
+      }
+      // تعديلات محلية لم تُرفع بعد: ارفعها أولاً ولا تستبدلها بنسخة السحابة
+      if (localStorage.getItem('naif_net_dirty') === '1' && Object.keys(ledger).length > 0) {
+        notify('جاري رفع التعديلات المحلية غير المرفوعة... ⏳');
+        const r = await pushLedgerToCloud();
+        if (r && r.ok === false) {
+          alert('❌ لم يتم الجلب لأن في جهازك تعديلات لم تُرفع، وفشل رفعها:\n' + r.msg + '\n\nبعد حل المشكلة اضغط «رفع إلى جوجل». حساباتك محفوظة في جهازك.');
+        }
+        return;
+      }
       notify('جاري فحص المزامنة مع السحابة... ⏳');
+      connSet('g', 'busy');
       try {
-        const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'nocache=' + Date.now());
+        const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()));
         const data = await res.json();
 
+        if (data && data.status === 'error') {
+          if (data.message === 'unauthorized') {
+            connSet('g', 'bad', 'المفتاح غير صحيح'); connMark('lastPull', false, 'المفتاح غير صحيح');
+            notify('🔑 مفتاح السحابة غير صحيح، الحسابات محفوظة في جهازك بأمان');
+            openUnifiedPanel('settings');
+          } else {
+            connSet('g', 'bad', data.message || 'خطأ من الخادم'); connMark('lastPull', false, data.message || 'خطأ من الخادم');
+            notify('تعذرت المزامنة: ' + (data.message || 'خطأ') + ' (حساباتك محفوظة في جهازك)');
+          }
+          return;
+        }
+
         if (data && typeof data === 'object' && Object.keys(data).length > 0) {
+          if (!isValidLedger(data)) {
+            connSet('g', 'bad', 'بيانات السحابة بصيغة غير متوقعة'); connMark('lastPull', false, 'صيغة غير متوقعة');
+            notify('بيانات السحابة بصيغة غير متوقعة، لم يتم استبدال حساباتك ✅');
+            return;
+          }
+          try { localStorage.setItem('naif_net_ledger_prev', JSON.stringify(ledger)); } catch (_) {}
           ledger = data;
           localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
           updateDropdowns();
           renderSummaryTable();
           if (activeCustomer) renderCustomerDetails();
+          connSet('g', 'ok', 'تم الجلب بنجاح'); connMark('lastPull', true, Object.keys(ledger).length + ' حساب');
           notify('تمت مزامنة الحسابات من السحابة بنجاح! ✅', '#059669');
         } else {
+          connSet('g', 'ok', 'السحابة فارغة حالياً'); connMark('lastPull', true, 'السحابة فارغة');
           if (Object.keys(ledger).length > 0) {
             saveState();
-            notify('تم رفع وتثبيت حساباتك إلى السحابة بنجاح! ✅', '#059669');
           } else {
             notify('السحابة والجهاز جاهزان لتسجيل الحسابات الجديدة ✅', '#059669');
           }
         }
       } catch (err) {
+        connSet('g', 'bad', navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت'); connMark('lastPull', false, 'لا يوجد اتصال');
         notify('تعذر الاتصال بالسحابة، الحسابات محفوظة في جهازك بأمان');
       }
+    }
+
+    // جلب يدوي من جوجل (للتأكد): يستبدل حسابات الجهاز بنسخة جوجل بعد تأكيد، ويحتفظ بنسخة احتياطية محلية
+    async function pullFromGoogle() {
+      if (!cloudURL || !cloudKeyNow()) {
+        alert('🔑 أدخل رابط السحابة والمفتاح من الإعدادات أولاً.');
+        openUnifiedPanel('settings');
+        return;
+      }
+      if (localStorage.getItem('naif_net_dirty') === '1' &&
+          !confirm('⚠️ في جهازك تعديلات لم تُرفع إلى جوجل بعد.\nالجلب سيستبدل حساباتك الحالية بنسخة جوجل (تُحفظ نسخة احتياطية محلية قبل الاستبدال).\n\nهل تريد المتابعة؟')) return;
+
+      connSet('g', 'busy');
+      notify('⏳ جاري الجلب من جوجل...');
+      const fail = (why) => { connSet('g', 'bad', why); connMark('lastPull', false, why); alert('❌ فشل الجلب من جوجل:\n' + why); };
+      try {
+        const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()));
+        const data = await res.json();
+        if (data && data.status === 'error') { fail(cloudFailReason(data)); return; }
+        if (!data || typeof data !== 'object' || Array.isArray(data)) { fail('ردّ غير مفهوم من الخادم'); return; }
+        if (Object.keys(data).length === 0) {
+          connSet('g', 'ok', 'السكربت يستجيب'); connMark('lastPull', true, 'السحابة فارغة');
+          alert('ℹ️ السحابة فارغة حالياً، لم يتغيّر شيء في جهازك.');
+          return;
+        }
+        if (!isValidLedger(data)) { fail('بيانات السحابة بصيغة غير متوقعة، لم يتم استبدال حساباتك'); return; }
+        try { localStorage.setItem('naif_net_ledger_prev', JSON.stringify(ledger)); } catch (_) {}
+        ledger = data;
+        localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
+        localStorage.removeItem('naif_net_dirty');
+        updateDropdowns();
+        renderSummaryTable();
+        if (activeCustomer) renderCustomerDetails();
+        connSet('g', 'ok', 'تم الجلب بنجاح'); connMark('lastPull', true, Object.keys(ledger).length + ' حساب');
+        alert('✅ تم الجلب من جوجل: ' + Object.keys(ledger).length + ' حساب.');
+      } catch (err) {
+        fail(navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت');
+      }
+    }
+
+    // رفع يدوي إلى جوجل (للتأكد): يستبدل نسخة جوجل بحسابات الجهاز بعد تأكيد
+    async function pushToGoogle() {
+      if (!cloudURL || !cloudKeyNow()) {
+        alert('🔑 أدخل رابط السحابة والمفتاح من الإعدادات أولاً.');
+        openUnifiedPanel('settings');
+        return;
+      }
+      const n = Object.keys(ledger).length;
+      if (n === 0) { alert('لا توجد حسابات في الجهاز لرفعها.'); return; }
+      if (!confirm('سيتم رفع ' + n + ' حساب من جهازك إلى جوجل واستبدال ما هناك.\n(الخادم يحتفظ بنسخة يومية احتياطية)\n\nمتابعة؟')) return;
+      notify('⏳ جاري الرفع إلى جوجل...');
+      const r = await pushLedgerToCloud();
+      if (r && r.ok) alert('✅ تم الرفع إلى جوجل: ' + n + ' حساب.');
+      else if (r && r.ok === false) alert('❌ فشل الرفع إلى جوجل:\n' + r.msg);
     }
 
     function saveState() {
@@ -889,20 +1478,12 @@ function doPost(e) {
       renderSummaryTable();
 
       if (cloudURL) {
-        const payload = JSON.stringify(ledger);
-
-        fetch(cloudURL, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: {
-            'Content-Type': 'text/plain;charset=utf-8'
-          },
-          body: payload
-        }).then(() => {
-          notify('تم حفظ وتحديث الحسابات في السحابة بنجاح! ✅', '#059669');
-        }).catch(err => {
-          navigator.sendBeacon(cloudURL, payload);
-        });
+        if (!cloudKeyNow()) {
+          notify('🔑 أدخل مفتاح السحابة ليتم الرفع، الحسابات محفوظة في جهازك');
+          return;
+        }
+        localStorage.setItem('naif_net_dirty', '1');
+        pushLedgerToCloud();
       }
     }
 
@@ -1281,6 +1862,8 @@ function doPost(e) {
     updateAppStatusBadge();
     updateDropdowns();
     renderSummaryTable();
+    renderConnPanel();
+    if (telegramToken && telegramChatId) checkTelegram();
     if (cloudURL) {
       syncWithCloud();
     }
