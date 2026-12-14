@@ -409,7 +409,7 @@ function readLatestFile(folder, fileName) {
   return "";
 }
 
-// لقطة يومية: تحفظ الحالة السابقة قبل أول كتابة في اليوم، وتبقى 14 يوماً
+// لقطة يومية: تحفظ الحالة السابقة قبل أول كتابة في اليوم، وتبقى دائماً
 function dailySnapshot_(folder, latestName, prefix) {
   var prev = readLatestFile(folder, latestName);
   if (!prev) return;
@@ -418,14 +418,7 @@ function dailySnapshot_(folder, latestName, prefix) {
   if (!folder.getFilesByName(name).hasNext()) {
     folder.createFile(name, prev, MimeType.PLAIN_TEXT);
   }
-  var cutoff = Date.now() - 14 * 24 * 3600 * 1000;
-  var it = folder.getFiles();
-  while (it.hasNext()) {
-    var f = it.next();
-    if (f.getName().indexOf("BACKUP_") === 0 &amp;&amp; f.getDateCreated().getTime() &lt; cutoff) {
-      f.setTrashed(true);
-    }
-  }
+  // لا حذف تلقائي للنسخ اليومية: تبقى كلها في Drive إلى أن تحذفها أنت
 }
 
 // ينشئ الملفات الجديدة أولاً ثم يحذف القديمة (لا نافذة يضيع فيها كل شيء)
@@ -990,7 +983,17 @@ function grantPermissions() {
   </div>
 
   <script>
-    let ledger = JSON.parse(localStorage.getItem('naif_net_ledger')) || {};
+    // تحميل آمن: ملف تالف أو بصيغة غير متوقعة لا يوقف التطبيق (ويُحفظ للرجوع إليه)
+    let ledger = (() => {
+      const raw = localStorage.getItem('naif_net_ledger');
+      try {
+        const l = JSON.parse(raw || '{}');
+        if (l && typeof l === 'object' && !Array.isArray(l) &&
+            Object.keys(l).every(n => l[n] && Array.isArray(l[n].transactions))) return l;
+      } catch (_) {}
+      if (raw) { try { localStorage.setItem('naif_net_ledger_broken', raw); } catch (_) {} }
+      return {};
+    })();
     let cloudURL = localStorage.getItem('naif_net_cloud_url') || '';
     let telegramToken = localStorage.getItem('naif_net_tg_token') || '';
     let telegramChatId = localStorage.getItem('naif_net_tg_chatid') || '';
@@ -1220,8 +1223,8 @@ function grantPermissions() {
         return;
       }
 
-      const backupData = JSON.stringify(ledger, null, 2);
-      const blob = new Blob([backupData], { type: 'application/json' });
+      // نسخة موحدة: بيانات البرنامجين في ملف واحد، تُستعاد في أي منهما
+      const { blob, fromCloud } = await combinedBackupBlob();
 
       const now = new Date();
       const timeString = now.toTimeString().split(' ')[0].replace(/:/g, '-');
@@ -1230,7 +1233,7 @@ function grantPermissions() {
       const formData = new FormData();
       formData.append('chat_id', telegramChatId);
       formData.append('document', blob, `naif-net-backup-${dateTimeString}.json`);
-      formData.append('caption', `📦 نسخة احتياطية لنظام نائف نت\n📅 التاريخ والوقت: ${now.toLocaleString('ar-YE')}`);
+      formData.append('caption', `📦 نسخة احتياطية موحدة لنظام نائف نت\n📅 التاريخ والوقت: ${now.toLocaleString('ar-YE')}\n${fromCloud ? '✅ تشمل البرنامجين' : '⚠️ دفتر الحسابات فقط (لم تُجلب بيانات نظام المحاسبة)'}`);
 
       connSet('tg', 'busy');
       notify('⏳ جاري إرسال النسخة الاحتياطية إلى تيليجرام...');
@@ -1258,34 +1261,313 @@ function grantPermissions() {
       }
     }
 
+    // استعادة أي نسخة: الموحدة (البرنامجين) / دفتر الحسابات / نظام المحاسبة
     function restoreFromJSON(event) {
       const file = event.target.files[0];
       if (!file) return;
 
       const reader = new FileReader();
       reader.onload = function(e) {
-        try {
-          const importedData = JSON.parse(e.target.result);
-          if (importedData && typeof importedData === 'object') {
-            if (confirm('⚠️ تنبيه: هل أنت متأكد من استعادة هذه البيانات؟ سيتم دمج أو استبدال البيانات الحالية بالنسخة المكتشفة.')) {
-              ledger = importedData;
-              saveState();
-              updateDropdowns();
-              renderSummaryTable();
-              if (activeCustomer) openCustomer(activeCustomer);
-              notify('✅ تمت استعادة الحسابات والبيانات بنجاح!', '#059669');
-            }
-          } else {
-            alert('❌ ملف النسخة الاحتياطية غير صالح أو تالف.');
-          }
-        } catch (error) {
-          console.error(error);
-          alert('❌ حدث خطأ أثناء قراءة ملف الـ JSON.');
+        let imported;
+        try { imported = JSON.parse(e.target.result); } catch (error) { alert('❌ الملف ليس نسخة احتياطية صالحة (JSON تالف).'); return; }
+
+        let fileLedger = null, fileDb = null, source = '';
+        if (imported && imported.naifnetBackup) {
+          if (isValidLedger(imported.ledger)) fileLedger = imported.ledger;
+          if (isProDb_(imported.db)) fileDb = imported.db;
+          source = imported.source || '';
+        } else if (isProDb_(imported)) {
+          fileDb = imported; source = 'pro';
+        } else if (isValidLedger(imported)) {
+          fileLedger = imported; source = 'ledger';
         }
+
+        let next = null;
+        if (fileDb && fileLedger) {
+          const fromDb = convertProDbToLedger(fileDb);
+          next = source === 'pro' ? unionLedgers_(fromDb, fileLedger) : unionLedgers_(fileLedger, fromDb);
+        } else if (fileDb) next = convertProDbToLedger(fileDb);
+        else if (fileLedger) next = JSON.parse(JSON.stringify(fileLedger));
+
+        if (!next || !Object.keys(next).length) { alert('❌ ملف النسخة الاحتياطية غير صالح أو فارغ.'); return; }
+
+        const n = Object.keys(next).length;
+        const tx = ledgerKeys_(next).size;
+        const kind = source === 'pro' ? ' (من نظام المحاسبة)' : '';
+        if (!confirm(`⚠️ سيتم استبدال حسابات هذا الجهاز بالنسخة${kind}:\n${n} حساب / ${tx} حركة\n\nتُحفظ نسخة من بياناتك الحالية في الجهاز قبل الاستبدال. متابعة؟`)) return;
+
+        try { localStorage.setItem('naif_net_ledger_prev', JSON.stringify(ledger)); } catch (_) {}
+        ledger = next;
+        // أول مزامنة بعد الاستعادة "إضافة فقط" حتى لا يُحذف شيء مما استعدته
+        localStorage.removeItem(LB_BASE);
+        localStorage.removeItem(LB_TOMB);
+        saveState();
+        if (activeCustomer && ledger[activeCustomer]) openCustomer(activeCustomer);
+        else if (activeCustomer) { activeCustomer = null; showView('summary'); }
+        notify(`✅ تمت الاستعادة: ${n} حساب / ${tx} حركة`, '#059669');
       };
       reader.readAsText(file);
       event.target.value = '';
     }
+
+    // =====================================================================
+    // النسخة الاحتياطية الموحدة + المزامنة الآمنة مع البرنامج الثاني (نظام المحاسبة)
+    // صيغة الملف: { naifnetBackup: 1, source, createdAt, db, ledger }
+    // =====================================================================
+    const LB_BASE = 'naif_net_ledger_base';     // ما كان مشتركاً مع السحابة في آخر مزامنة
+    const LB_TOMB = 'naif_net_deleted';         // ما حذفته أنت هنا (حتى لا تُرجعه السحابة)
+    const LB_MAX_AUTO_REMOVE = 20;              // حماية: لا حذف تلقائي لأكثر من هذا العدد دفعة واحدة
+
+    function txKey_(id) {
+      const d = String(id == null ? '' : id).replace(/\D/g, '');
+      const n = Number(d);
+      return d && n ? String(n) : '';
+    }
+
+    function readJsonLS_(k, def) {
+      try { const v = JSON.parse(localStorage.getItem(k) || 'null'); return v == null ? def : v; } catch (_) { return def; }
+    }
+
+    function readBase_() {
+      const b = readJsonLS_(LB_BASE, {});
+      return { tx: new Set(b.tx || []), cust: new Set(b.cust || []) };
+    }
+
+    function writeBase_(txKeys, custNames) {
+      try { localStorage.setItem(LB_BASE, JSON.stringify({ tx: [...txKeys], cust: [...custNames] })); } catch (_) {}
+    }
+
+    function ledgerKeys_(l) {
+      const keys = new Set();
+      Object.keys(l).forEach(n => (l[n].transactions || []).forEach(t => { const k = txKey_(t.id); if (k) keys.add(k); }));
+      return keys;
+    }
+
+    function addTombstones_(ids, custName) {
+      const t = readJsonLS_(LB_TOMB, { tx: [], cust: [] });
+      ids.forEach(id => { const k = txKey_(id); if (k && !t.tx.includes(k)) t.tx.push(k); });
+      if (custName && !t.cust.includes(custName)) t.cust.push(custName);
+      t.tx = t.tx.slice(-3000); t.cust = t.cust.slice(-500);
+      try { localStorage.setItem(LB_TOMB, JSON.stringify(t)); } catch (_) {}
+    }
+
+    function isProDb_(d) {
+      return !!(d && typeof d === 'object' && Array.isArray(d.clients) && Array.isArray(d.transactions));
+    }
+
+    // تحويل قاعدة نظام المحاسبة إلى دفتر حسابات (نفس منطق سكربت جوجل)
+    function convertProDbToLedger(pdb) {
+      const out = {};
+      (pdb.clients || []).forEach(c => {
+        const txs = (pdb.transactions || []).filter(t => t.clientId === c.id).slice().reverse().map(t => {
+          const isCredit = (Number(t.paid) || 0) > 0 && (Number(t.billTotal) || 0) === 0;
+          const itemsText = (t.items && t.items.length) ? t.items.map(i => `${i.name} (${i.qty}×${i.price})`).join('، ') : '';
+          return {
+            id: Number(String(t.id || '').replace(/\D/g, '')) || Date.now(),
+            date: t.isoDate || (String(t.date || '').match(/\d{4}-\d{2}-\d{2}/) || [''])[0],
+            time: '',
+            type: isCredit ? 'credit' : 'debit',
+            amount: isCredit ? (Number(t.paid) || 0) : Math.abs(Number(t.billTotal) || 0),
+            note: itemsText ? (t.note ? itemsText + ' - ' + t.note : itemsText) : (t.note || '')
+          };
+        });
+        out[String(c.name || '').trim()] = { phone: c.phone || '', transactions: txs };
+      });
+      return out;
+    }
+
+    // اتحاد دفترين بلا تكرار (الأساس يبقى، ويُضاف من الثاني ما ليس فيه)
+    function unionLedgers_(baseL, extraL) {
+      const res = JSON.parse(JSON.stringify(baseL));
+      const have = ledgerKeys_(res);
+      Object.keys(extraL || {}).forEach(n => {
+        const e = extraL[n];
+        if (!e || !Array.isArray(e.transactions)) return;
+        if (!res[n]) res[n] = { phone: e.phone || '', transactions: [] };
+        else if (!res[n].phone && e.phone) res[n].phone = e.phone;
+        e.transactions.forEach(t => {
+          const k = txKey_(t.id);
+          if (k && have.has(k)) return;
+          res[n].transactions.push({ ...t });
+          if (k) have.add(k);
+        });
+      });
+      return res;
+    }
+
+    async function fetchWithTimeout_(u, ms) {
+      const ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      const t = ctl ? setTimeout(() => ctl.abort(), ms) : null;
+      try { return await fetch(u, ctl ? { signal: ctl.signal } : {}); } finally { if (t) clearTimeout(t); }
+    }
+
+    // قاعدة نظام المحاسبة (على موقع آخر) تُجلب من السحابة المشتركة: action=restore
+    async function fetchCloudProDb_() {
+      if (!cloudURL || !navigator.onLine || !cloudKeyNow()) return null;
+      try {
+        const res = await fetchWithTimeout_(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'action=restore&nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()), 8000);
+        const out = JSON.parse(await res.text());
+        return out && out.status === 'success' && isProDb_(out.data) ? out.data : null;
+      } catch (_) { return null; }
+    }
+
+    function buildCombinedBackup(cloudDb) {
+      let proDb = cloudDb || null;
+      if (!proDb) {
+        try { const d = JSON.parse(localStorage.getItem('naifnet_accounting_db') || 'null'); if (isProDb_(d)) proDb = d; } catch (_) {}
+      }
+      return { naifnetBackup: 1, source: 'ledger', createdAt: new Date().toISOString(), dbFrom: cloudDb ? 'cloud' : (proDb ? 'local' : 'none'), db: proDb, ledger: JSON.parse(JSON.stringify(ledger)) };
+    }
+
+    // يرجع { blob, fromCloud }: fromCloud=true يعني الملف فيه قاعدة نظام المحاسبة الفعلية من السحابة
+    async function combinedBackupBlob() {
+      const cloudDb = await fetchCloudProDb_();
+      const blob = new Blob([JSON.stringify(buildCombinedBackup(cloudDb), null, 2)], { type: 'application/json;charset=utf-8' });
+      return { blob, fromCloud: !!cloudDb };
+    }
+
+    // دمج ثلاثي مع دفتر السحابة:
+    //  - يضيف الجديد من السحابة (إلا ما حذفته أنت هنا)
+    //  - يحذف ما حذفه نظام المحاسبة (فقط حركات أصلها هناك، لا يمس ما أنشأته هنا)
+    //  - يحدّث الحركات التي أصلها نظام المحاسبة (لو عُدّلت هناك)
+    function mergeCloudIntoLedger_(cloud) {
+      const base = readBase_();
+      const tomb = readJsonLS_(LB_TOMB, { tx: [], cust: [] });
+      const tombTx = new Set(tomb.tx || []);
+      const tombCust = new Set(tomb.cust || []);
+      const local = new Map();
+      Object.keys(ledger).forEach(n => (ledger[n].transactions || []).forEach(t => { const k = txKey_(t.id); if (k) local.set(k, { n, t }); }));
+      const cloudKeys = new Set();
+      let added = 0, updated = 0;
+
+      Object.keys(cloud).forEach(n => {
+        const e = cloud[n];
+        const exists = !!ledger[n];
+        if (!exists && (e.transactions || []).length === 0) {
+          if (!base.cust.has(n) && !tombCust.has(n)) ledger[n] = { phone: e.phone || '', transactions: [] };
+          return;
+        }
+        (e.transactions || []).forEach(ct => {
+          const k = txKey_(ct.id);
+          if (!k) return;
+          cloudKeys.add(k);
+          const loc = local.get(k);
+          if (loc) {
+            // حركة أصلها نظام المحاسبة: نسخة السحابة هي المرجع
+            if (!loc.t.src && JSON.stringify(loc.t) !== JSON.stringify(ct)) {
+              const arr = ledger[loc.n].transactions;
+              arr.splice(arr.indexOf(loc.t), 1);
+              if (!ledger[n]) ledger[n] = { phone: e.phone || '', transactions: [] };
+              ledger[n].transactions.push({ ...ct });
+              local.set(k, { n, t: ledger[n].transactions[ledger[n].transactions.length - 1] });
+              updated++;
+            }
+            return;
+          }
+          if (base.tx.has(k) || tombTx.has(k)) return; // حذفتها أنت هنا
+          if (!ledger[n]) ledger[n] = { phone: e.phone || '', transactions: [] };
+          ledger[n].transactions.push({ ...ct });
+          added++;
+        });
+        if (ledger[n] && !ledger[n].phone && e.phone) ledger[n].phone = e.phone;
+      });
+
+      const toRemove = [];
+      local.forEach(({ n, t }, k) => { if (!t.src && base.tx.has(k) && !cloudKeys.has(k)) toRemove.push({ n, t }); });
+      let removed = 0, removeSkipped = 0;
+      if (toRemove.length > LB_MAX_AUTO_REMOVE) removeSkipped = toRemove.length;
+      else toRemove.forEach(({ n, t }) => {
+        const arr = ledger[n].transactions; const i = arr.indexOf(t);
+        if (i >= 0) { arr.splice(i, 1); removed++; }
+      });
+
+      // حسابات فارغة حذفها نظام المحاسبة
+      Object.keys(ledger).forEach(n => {
+        if (!cloud[n] && base.cust.has(n) && ledger[n].transactions.length === 0) delete ledger[n];
+      });
+      return { added, updated, removed, removeSkipped };
+    }
+
+    function refreshLedgerUI_() {
+      updateDropdowns();
+      renderSummaryTable();
+      if (activeCustomer && ledger[activeCustomer]) renderCustomerDetails();
+      else if (activeCustomer && !ledger[activeCustomer]) { activeCustomer = null; showView('summary'); }
+    }
+
+    let ledgerSyncBusy = false;
+    let ledgerSyncAgain = false;
+
+    // المزامنة الآمنة: جلب ← دمج ← رفع (عند الحاجة). ترجع {ok, msg}
+    async function autoSyncLedger(silent) {
+      if (!cloudURL || !cloudKeyNow()) return { ok: false, msg: 'no_settings' };
+      if (!navigator.onLine) {
+        connSet('g', 'bad', 'لا يوجد اتصال — سيُرفع تلقائياً عند عودة الإنترنت');
+        return { ok: false, msg: 'لا يوجد اتصال بالإنترنت' };
+      }
+      if (ledgerSyncBusy) { ledgerSyncAgain = true; return { ok: null, msg: 'busy' }; }
+      ledgerSyncBusy = true;
+      connSet('g', 'busy');
+      try {
+        const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()));
+        let data = null;
+        try { data = JSON.parse(await res.text()); } catch (_) {}
+        if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('ردّ غير مفهوم من الخادم (تأكد من رابط السكربت وأن النشر Anyone)');
+        if (data.status === 'error') throw new Error(cloudFailReason(data));
+        if (!isValidLedger(data)) throw new Error('بيانات السحابة بصيغة غير متوقعة، لم يتغير شيء في جهازك');
+
+        const before = JSON.stringify(ledger);
+        const m = mergeCloudIntoLedger_(data);
+        if (JSON.stringify(ledger) !== before) {
+          try { localStorage.setItem('naif_net_ledger_prev', before); } catch (_) {}
+          localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
+          refreshLedgerUI_();
+        }
+        connMark('lastPull', true, Object.keys(data).length + ' حساب');
+
+        // يحتاج رفع؟ (تعديلات محلية لم تُرفع، أو عندك ما ليس في السحابة)
+        const cloudKeys = ledgerKeys_(data);
+        const localKeys = ledgerKeys_(ledger);
+        const localOnly = [...localKeys].some(k => !cloudKeys.has(k));
+        const needPush = localStorage.getItem('naif_net_dirty') === '1' || localOnly;
+
+        let pushed = { ok: true };
+        if (needPush && Object.keys(ledger).length > 0) {
+          pushed = await pushLedgerToCloud(true);
+        } else {
+          localStorage.removeItem('naif_net_dirty');
+          writeBase_([...localKeys].filter(k => cloudKeys.has(k)), Object.keys(ledger).filter(n => data[n]));
+          connSet('g', 'ok', 'متزامن');
+        }
+
+        const note = [];
+        if (m.added) note.push(`➕ ${m.added} حركة جديدة`);
+        if (m.updated) note.push(`✏️ ${m.updated} حركة محدّثة`);
+        if (m.removed) note.push(`➖ ${m.removed} حركة حُذفت في نظام المحاسبة`);
+        if (m.removeSkipped) note.push(`⚠️ تم تجاهل حذف ${m.removeSkipped} حركة دفعة واحدة للحماية`);
+        if (pushed && pushed.ok === false) return { ok: false, msg: pushed.msg };
+        if (!silent || note.length) notify('✅ تمت المزامنة' + (note.length ? ': ' + note.join(' | ') : ''), '#059669');
+        return { ok: true, msg: '' };
+      } catch (err) {
+        const why = (err && err.message && !/fetch|network|Load failed/i.test(err.message))
+          ? err.message
+          : (navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت');
+        connSet('g', 'bad', why); connMark('lastPull', false, why);
+        if (!silent) notify('تعذرت المزامنة: ' + why + ' (حساباتك محفوظة في جهازك)');
+        return { ok: false, msg: why };
+      } finally {
+        ledgerSyncBusy = false;
+        if (ledgerSyncAgain) { ledgerSyncAgain = false; autoSyncLedger(true); }
+      }
+    }
+
+    // رفع كل ما تأخر بسبب انقطاع الإنترنت
+    function flushPendingLedger() {
+      if (!navigator.onLine || !cloudURL || !cloudKeyNow()) return;
+      if (localStorage.getItem('naif_net_dirty') === '1') autoSyncLedger(true);
+    }
+    window.addEventListener('online', () => setTimeout(flushPendingLedger, 1500));
+    setInterval(flushPendingLedger, 60000);
 
     function cloudKeyNow() {
       return (localStorage.getItem('naif_net_cloud_key') || '').trim();
@@ -1310,11 +1592,13 @@ function grantPermissions() {
     }
 
     // رفع الدفتر إلى السحابة مع التحقق من رد الخادم، ويرجع {ok, msg}
-    async function pushLedgerToCloud() {
+    async function pushLedgerToCloud(silent) {
       if (cloudPushing) { cloudPushAgain = true; return { ok: null, msg: 'busy' }; }
       cloudPushing = true;
       connSet('g', 'busy');
       let result = { ok: false, msg: 'خطأ' };
+      const snapshotKeys = ledgerKeys_(ledger);
+      const snapshotCust = Object.keys(ledger);
       try {
         const payload = JSON.stringify({
           timestamp: new Date().toLocaleString('en-GB'),
@@ -1330,8 +1614,9 @@ function grantPermissions() {
         try { out = JSON.parse(await res.text()); } catch (_) {}
         if (out && (out.status === 'success' || out.status === 'ok' || out.result === 'ok')) {
           if (!cloudPushAgain) localStorage.removeItem('naif_net_dirty');
+          writeBase_(snapshotKeys, snapshotCust); // السحابة الآن = هذه النسخة
           connSet('g', 'ok', 'تم الرفع بنجاح'); connMark('lastPush', true, '');
-          notify('تم حفظ وتحديث الحسابات في السحابة بنجاح! ✅', '#059669');
+          if (!silent) notify('تم حفظ وتحديث الحسابات في السحابة بنجاح! ✅', '#059669');
           result = { ok: true, msg: '' };
         } else {
           const why = cloudFailReason(out);
@@ -1344,78 +1629,34 @@ function grantPermissions() {
       } catch (err) {
         const why = navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت';
         connSet('g', 'bad', why); connMark('lastPush', false, 'لا يوجد اتصال');
-        notify('لا يوجد اتصال بالسحابة، الحسابات محفوظة في جهازك وستُرفع لاحقاً');
+        notify('لا يوجد اتصال بالسحابة، الحسابات محفوظة في جهازك وستُرفع تلقائياً عند عودة الإنترنت');
         result = { ok: false, msg: why };
       } finally {
         cloudPushing = false;
-        if (cloudPushAgain) { cloudPushAgain = false; pushLedgerToCloud(); }
+        if (cloudPushAgain) { cloudPushAgain = false; autoSyncLedger(true); }
       }
       return result;
     }
 
-    async function syncWithCloud() {
+    // زر «مزامنة السحابة» والتشغيل عند الفتح: دمج آمن في الاتجاهين بدل الاستبدال
+    async function syncWithCloud(silent) {
       if (!cloudURL) {
-        openUnifiedPanel('settings');
+        if (!silent) openUnifiedPanel('settings');
         return;
       }
       if (!cloudKeyNow()) {
         notify('🔑 أدخل مفتاح السحابة في الإعدادات أولاً');
-        openUnifiedPanel('settings');
+        if (!silent) openUnifiedPanel('settings');
         return;
       }
-      // تعديلات محلية لم تُرفع بعد: ارفعها أولاً ولا تستبدلها بنسخة السحابة
-      if (localStorage.getItem('naif_net_dirty') === '1' && Object.keys(ledger).length > 0) {
-        notify('جاري رفع التعديلات المحلية غير المرفوعة... ⏳');
-        const r = await pushLedgerToCloud();
-        if (r && r.ok === false) {
-          alert('❌ لم يتم الجلب لأن في جهازك تعديلات لم تُرفع، وفشل رفعها:\n' + r.msg + '\n\nبعد حل المشكلة اضغط «رفع إلى جوجل». حساباتك محفوظة في جهازك.');
-        }
+      if (!navigator.onLine) {
+        notify('📴 لا يوجد إنترنت. حساباتك محفوظة في جهازك وستُزامن تلقائياً عند عودة الاتصال');
+        renderConnPanel();
         return;
       }
-      notify('جاري فحص المزامنة مع السحابة... ⏳');
-      connSet('g', 'busy');
-      try {
-        const res = await fetch(cloudURL + (cloudURL.includes('?') ? '&' : '?') + 'nocache=' + Date.now() + '&key=' + encodeURIComponent(cloudKeyNow()));
-        const data = await res.json();
-
-        if (data && data.status === 'error') {
-          if (data.message === 'unauthorized') {
-            connSet('g', 'bad', 'المفتاح غير صحيح'); connMark('lastPull', false, 'المفتاح غير صحيح');
-            notify('🔑 مفتاح السحابة غير صحيح، الحسابات محفوظة في جهازك بأمان');
-            openUnifiedPanel('settings');
-          } else {
-            connSet('g', 'bad', data.message || 'خطأ من الخادم'); connMark('lastPull', false, data.message || 'خطأ من الخادم');
-            notify('تعذرت المزامنة: ' + (data.message || 'خطأ') + ' (حساباتك محفوظة في جهازك)');
-          }
-          return;
-        }
-
-        if (data && typeof data === 'object' && Object.keys(data).length > 0) {
-          if (!isValidLedger(data)) {
-            connSet('g', 'bad', 'بيانات السحابة بصيغة غير متوقعة'); connMark('lastPull', false, 'صيغة غير متوقعة');
-            notify('بيانات السحابة بصيغة غير متوقعة، لم يتم استبدال حساباتك ✅');
-            return;
-          }
-          try { localStorage.setItem('naif_net_ledger_prev', JSON.stringify(ledger)); } catch (_) {}
-          ledger = data;
-          localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
-          updateDropdowns();
-          renderSummaryTable();
-          if (activeCustomer) renderCustomerDetails();
-          connSet('g', 'ok', 'تم الجلب بنجاح'); connMark('lastPull', true, Object.keys(ledger).length + ' حساب');
-          notify('تمت مزامنة الحسابات من السحابة بنجاح! ✅', '#059669');
-        } else {
-          connSet('g', 'ok', 'السحابة فارغة حالياً'); connMark('lastPull', true, 'السحابة فارغة');
-          if (Object.keys(ledger).length > 0) {
-            saveState();
-          } else {
-            notify('السحابة والجهاز جاهزان لتسجيل الحسابات الجديدة ✅', '#059669');
-          }
-        }
-      } catch (err) {
-        connSet('g', 'bad', navigator.onLine ? 'تعذر الوصول إلى رابط السحابة' : 'لا يوجد اتصال بالإنترنت'); connMark('lastPull', false, 'لا يوجد اتصال');
-        notify('تعذر الاتصال بالسحابة، الحسابات محفوظة في جهازك بأمان');
-      }
+      if (!silent) notify('جاري المزامنة مع السحابة... ⏳');
+      const r = await autoSyncLedger(!!silent);
+      if (r && r.ok === false && !silent && r.msg === 'المفتاح غير صحيح') openUnifiedPanel('settings');
     }
 
     // جلب يدوي من جوجل (للتأكد): يستبدل حسابات الجهاز بنسخة جوجل بعد تأكيد، ويحتفظ بنسخة احتياطية محلية
@@ -1446,6 +1687,8 @@ function grantPermissions() {
         ledger = data;
         localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
         localStorage.removeItem('naif_net_dirty');
+        writeBase_(ledgerKeys_(ledger), Object.keys(ledger));
+        localStorage.removeItem(LB_TOMB);
         updateDropdowns();
         renderSummaryTable();
         if (activeCustomer) renderCustomerDetails();
@@ -1474,6 +1717,7 @@ function grantPermissions() {
 
     function saveState() {
       localStorage.setItem('naif_net_ledger', JSON.stringify(ledger));
+      localStorage.setItem('naif_net_dirty', '1'); // بانتظار الرفع (يُرفع تلقائياً عند توفر الإنترنت)
       updateDropdowns();
       renderSummaryTable();
 
@@ -1482,8 +1726,12 @@ function grantPermissions() {
           notify('🔑 أدخل مفتاح السحابة ليتم الرفع، الحسابات محفوظة في جهازك');
           return;
         }
-        localStorage.setItem('naif_net_dirty', '1');
-        pushLedgerToCloud();
+        if (!navigator.onLine) {
+          notify('📴 محفوظ في جهازك، وسيُرفع تلقائياً عند عودة الإنترنت');
+          renderConnPanel();
+          return;
+        }
+        autoSyncLedger(true);
       }
     }
 
@@ -1682,6 +1930,7 @@ function grantPermissions() {
 
     function deleteTransaction(id) {
       if (!confirm('حذف هذه العملية؟')) return;
+      addTombstones_([id]);
       ledger[activeCustomer].transactions = ledger[activeCustomer].transactions.filter(t => t.id !== id);
       saveState();
       renderCustomerDetails();
@@ -1689,6 +1938,7 @@ function grantPermissions() {
 
     function deleteCurrentCustomer() {
       if (!confirm(`حذف حساب "${activeCustomer}" بالكامل؟`)) return;
+      addTombstones_((ledger[activeCustomer].transactions || []).map(t => t.id), activeCustomer);
       delete ledger[activeCustomer];
       activeCustomer = null;
       saveState();
@@ -1864,8 +2114,8 @@ function grantPermissions() {
     renderSummaryTable();
     renderConnPanel();
     if (telegramToken && telegramChatId) checkTelegram();
-    if (cloudURL) {
-      syncWithCloud();
+    if (cloudURL && navigator.onLine) {
+      syncWithCloud(true); // دمج آمن + رفع ما تأخر أثناء انقطاع الإنترنت
     }
 
     document.getElementById('entry-trans-date').valueAsDate = new Date();
@@ -2233,7 +2483,8 @@ function grantPermissions() {
         time,
         type,
         amount,
-        note
+        note,
+        src: 'ledger' // أُنشئت في دفتر الحسابات (للمزامنة الآمنة مع البرنامج الثاني)
       });
 
       saveState();
@@ -2472,11 +2723,12 @@ function grantPermissions() {
       };
     }
 
-    function downloadBackupToDevice() {
+    async function downloadBackupToDevice() {
       const stamp = getFormattedDateAndTimeParts(new Date()).fullStamp;
       const fileName = `naif-net-backup-${stamp}.json`;
-      const jsonStr = JSON.stringify(ledger, null, 2);
-      const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+      // نسخة موحدة: بيانات البرنامجين في ملف واحد، تُستعاد في أي منهما
+      notify('⏳ جاري تجهيز النسخة الموحدة...');
+      const { blob, fromCloud } = await combinedBackupBlob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
@@ -2485,7 +2737,9 @@ function grantPermissions() {
       a.click();
       document.body.removeChild(a);
       setTimeout(() => URL.revokeObjectURL(url), 1500);
-      notify(`✅ تم تحميل النسخة الاحتياطية للجوال: ${fileName}`, '#059669');
+      notify(fromCloud
+        ? `✅ تم تحميل النسخة الموحدة (البرنامجين): ${fileName}`
+        : `✅ تم التحميل. ⚠️ بدون إنترنت: النسخة فيها دفتر الحسابات فقط`, '#059669');
     }
 
     async function deflateBytes(bytes) {
