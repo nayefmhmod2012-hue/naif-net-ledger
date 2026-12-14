@@ -1368,7 +1368,9 @@ function grantPermissions() {
             time: '',
             type: isCredit ? 'credit' : 'debit',
             amount: isCredit ? (Number(t.paid) || 0) : Math.abs(Number(t.billTotal) || 0),
-            note: itemsText ? (t.note ? itemsText + ' - ' + t.note : itemsText) : (t.note || '')
+            note: itemsText ? (t.note ? itemsText + ' - ' + t.note : itemsText)
+              : (t.note || (isCredit ? (t.payMethod ? `واصل (${t.payMethod})` : 'واصل') : '')),
+            ...(isCredit && t.payMethod ? { payMethod: t.payMethod } : {})
           };
         });
         out[String(c.name || '').trim()] = { phone: c.phone || '', transactions: txs };
@@ -2183,6 +2185,11 @@ function grantPermissions() {
 
     const CREDIT_CHANNELS = ['نقد', 'حوالة', 'كريمي إيداع', 'جيب', 'ون كاش', 'فلوسك'];
 
+    // نفس أسماء طرق الدفع في نظام المحاسبة
+    function normalizePayMethod_(ch) {
+      return ch === 'نقد' ? 'نقداً' : (ch || 'نقداً');
+    }
+
     function isCreditMode(mode) {
       return mode === 'normal_credit' || mode === 'settled';
     }
@@ -2484,6 +2491,8 @@ function grantPermissions() {
         type,
         amount,
         note,
+        // طريقة الدفع (نفس قائمة نظام المحاسبة) حتى تظهر في البرنامجين
+        ...(type === 'credit' && isCreditMode(mode) ? { payMethod: normalizePayMethod_(document.getElementById('entry-payment-channel').value) } : {}),
         src: 'ledger' // أُنشئت في دفتر الحسابات (للمزامنة الآمنة مع البرنامج الثاني)
       });
 
