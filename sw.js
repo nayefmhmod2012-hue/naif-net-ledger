@@ -2,7 +2,7 @@
 // مهم: البرنامجان على نفس النطاق يتشاركان مخزن الكاش، لذلك كل برنامج يحذف كاشه القديم فقط
 const CACHE_PREFIX = 'naif-net-ledger-';
 const OLD_PREFIXES = ['naif-net-v'];
-const CACHE_NAME = CACHE_PREFIX + 'v8';
+const CACHE_NAME = CACHE_PREFIX + 'v8-2026-12-15'; // غيّر هذا الرقم مع كل إصدار
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
