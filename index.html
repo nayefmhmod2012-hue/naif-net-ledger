@@ -630,6 +630,7 @@ function grantPermissions() {
         <button onclick="downloadBackupToDevice()" class="btn btn-green">📱 حفظ نسخة للجوال</button>
         <button onclick="backupToTelegram()" class="btn btn-telegram">📤 نسخ تيليجرام</button>
         <button onclick="document.getElementById('restore-file').click()" class="btn btn-restore">📥 استعادة نسخة</button>
+        <button onclick="offerLedgerDuplicateCleanup_(true)" class="btn btn-glass">🧹 تنظيف المكررات</button>
         <input type="file" id="restore-file" accept=".json" style="display: none;" onchange="restoreFromJSON(event)">
         <button onclick="openUnifiedPanel('settings')" class="btn btn-glass">⚙️ إعدادات السحابة وتيليجرام والتعليمات</button>
         <button onclick="exportAllToExcel()" class="btn btn-green">📊 تصدير Excel</button>
@@ -1474,6 +1475,8 @@ function grantPermissions() {
           if (base.tx.has(k) || tombTx.has(k)) return; // حذفتها أنت هنا
           if (!ledger[n]) ledger[n] = { phone: e.phone || '', transactions: [] };
           ledger[n].transactions.push({ ...ct });
+          // تسجيلها كموجودة حتى لا تُضاف مرة ثانية لو جاءت مكررة من السحابة
+          local.set(k, { n, t: ledger[n].transactions[ledger[n].transactions.length - 1] });
           added++;
         });
         if (ledger[n] && !ledger[n].phone && e.phone) ledger[n].phone = e.phone;
@@ -1588,6 +1591,29 @@ function grantPermissions() {
       const next = Math.max(max + 1, Number(pdb.settings && pdb.settings.nextVoucherNo) || 0, Number(localStorage.getItem(LB_NEXT_NO)) || 0);
       localStorage.setItem(LB_NEXT_NO, String(next));
       return changed;
+    }
+
+    // نفس الحركة مرتين (نفس الرقم الداخلي): تبقى نسخة واحدة، بعد موافقتك
+    function offerLedgerDuplicateCleanup_(fromButton) {
+      const seen = new Set();
+      const extra = [];
+      Object.keys(ledger).forEach(n => (ledger[n].transactions || []).forEach(t => {
+        const k = txKey_(t.id);
+        if (!k) return;
+        if (seen.has(k)) extra.push({ n, t }); else seen.add(k);
+      }));
+      if (!extra.length) { if (fromButton) notify('✅ لا توجد حركات مكررة', '#059669'); return 0; }
+      const lines = extra.slice(0, 15).map(({ n, t }) => `• ${n} | ${t.date} | ${Number(t.amount).toLocaleString()} ريال`).join('\n');
+      if (!confirm(`🧹 وُجدت ${extra.length} حركة مكررة (نفس الحركة مسجلة مرتين):\n\n${lines}${extra.length > 15 ? '\n…' : ''}\n\nحذف النسخ المكررة فقط؟ (تبقى نسخة واحدة من كل حركة، وتُحفظ نسخة من بياناتك قبل الحذف)`)) return 0;
+      try { localStorage.setItem('naif_net_ledger_prev', JSON.stringify(ledger)); } catch (_) {}
+      extra.forEach(({ n, t }) => {
+        const arr = ledger[n].transactions; const i = arr.indexOf(t);
+        if (i >= 0) arr.splice(i, 1);
+      });
+      saveState();
+      refreshLedgerUI_();
+      notify(`🧹 تم حذف ${extra.length} حركة مكررة`, '#059669');
+      return extra.length;
     }
 
     // رفع كل ما تأخر بسبب انقطاع الإنترنت
@@ -2144,7 +2170,9 @@ function grantPermissions() {
     renderConnPanel();
     if (telegramToken && telegramChatId) checkTelegram();
     if (cloudURL && navigator.onLine) {
-      syncWithCloud(true); // دمج آمن + رفع ما تأخر أثناء انقطاع الإنترنت
+      syncWithCloud(true).then(() => offerLedgerDuplicateCleanup_()); // دمج آمن + رفع ما تأخر، ثم فحص المكررات
+    } else {
+      setTimeout(() => offerLedgerDuplicateCleanup_(), 800);
     }
 
     document.getElementById('entry-trans-date').valueAsDate = new Date();
